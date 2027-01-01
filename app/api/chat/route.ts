@@ -8,6 +8,98 @@ const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || "";
 const OLLAMA_HOST = process.env.OLLAMA_HOST || "http://127.0.0.1:11434";
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || "llama3";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
+const GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
+const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash:free";
+
+// Fast models first. Your GEMINI_MODEL (if set) is always tried first.
+const GEMINI_CHAIN = Array.from(new Set([
+    process.env.GEMINI_MODEL || "",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-2.5-flash-lite",
+].filter(Boolean)));
+
+// Remember which model works / failed so slow or broken models are not retried on every message
+const failedUntil: Record<string, number> = {};
+let lastGoodGemini = "";
+
+async function fetchWithTimeout(url: string, init: RequestInit, ms: number) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+        return await fetch(url, { ...init, signal: controller.signal });
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function callGemini(systemInstruction: string, history: { role: string; content: string }[]): Promise<string | null> {
+    if (!GEMINI_API_KEY) return null;
+    const order = Array.from(new Set([lastGoodGemini, ...GEMINI_CHAIN].filter(Boolean)));
+    for (const model of order) {
+        if ((failedUntil[model] || 0) > Date.now()) continue;
+        try {
+            const res = await fetchWithTimeout(
+                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        systemInstruction: { parts: [{ text: systemInstruction }] },
+                        contents: history.map((m) => ({
+                            role: m.role === "assistant" ? "model" : "user",
+                            parts: [{ text: m.content }],
+                        })),
+                        generationConfig: { maxOutputTokens: 800, temperature: 0.6 },
+                    }),
+                },
+                12000
+            );
+            if (!res.ok) {
+                const t = (await res.text().catch(() => "")).slice(0, 200);
+                console.warn(`chat: Gemini ${model} failed (${res.status}): ${t}`);
+                failedUntil[model] = Date.now() + (res.status === 429 ? 60_000 : 10 * 60_000);
+                continue;
+            }
+            const data = await res.json();
+            const text = (data.candidates?.[0]?.content?.parts || []).map((p: any) => p.text || "").join("").trim();
+            if (text) {
+                lastGoodGemini = model;
+                return text;
+            }
+        } catch (err) {
+            console.warn(`chat: Gemini ${model} timed out or errored`);
+            failedUntil[model] = Date.now() + 30_000;
+        }
+    }
+    return null;
+}
+
+// Groq / OpenRouter / LiteRouter all use the OpenAI chat format
+async function callOpenAICompat(url: string, key: string, model: string, messages: any[], ms: number, extra: any = {}): Promise<string | null> {
+    try {
+        const res = await fetchWithTimeout(
+            url,
+            {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+                body: JSON.stringify({ model, messages, max_tokens: 600, temperature: 0.6, ...extra }),
+            },
+            ms
+        );
+        if (!res.ok) {
+            console.warn(`chat: ${model} failed (${res.status}): ${(await res.text().catch(() => "")).slice(0, 160)}`);
+            return null;
+        }
+        const data = await res.json();
+        return data.choices?.[0]?.message?.content?.trim() || null;
+    } catch {
+        console.warn(`chat: ${model} timed out or errored`);
+        return null;
+    }
+}
 
 // Fallback question bank tailored dynamically to candidate CV skills & interview types
 function generateFallbackQuestion(type: string, cv: any, messagesCount: number, lastUserMessage: string, topic?: string): string {
@@ -97,7 +189,7 @@ CRITICAL MANDATE FOR EVALUATION:
             systemInstruction += `\n\nAUTOMATIC CV PREDICTION & TAILORING:
 - Analyzed Student Resume File: ${cv.fileName}
 - Detected Core Skills: ${cv.summary?.skills?.join(", ") || "Software Engineering, Problem Solving"}
-- Resume Context: ${cv.rawText ? cv.rawText.slice(0, 1000) : "Candidate resume attached"}
+- Resume Context: ${cv.rawText ? cv.rawText.slice(0, 700) : "Candidate resume attached"}
 IMPORTANT INSTRUCTION: Automatically predict the candidate's primary focus areas directly from their CV data. Craft targeted, personalized interview questions based on their experience and projects!`;
         }
 
@@ -144,101 +236,38 @@ IMPORTANT INSTRUCTION: Automatically predict the candidate's primary focus areas
             }
         }
 
-        // 1. TRY GEMINI NATIVE API IF KEY PRESENT
-        if (GEMINI_API_KEY) {
-            try {
-                const geminiRes = await fetch(
-                    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`,
-                    {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                            contents: formattedMessages.map(m => ({
-                                role: m.role === "assistant" ? "model" : "user",
-                                parts: [{ text: m.content }]
-                            }))
-                        })
-                    }
-                );
-                if (geminiRes.ok) {
-                    const geminiData = await geminiRes.json();
-                    const text = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
-                    if (text) {
-                        return NextResponse.json({
-                            role: "ai",
-                            content: text,
-                            timestamp: new Date().toISOString()
-                        });
-                    }
-                }
-            } catch (err) {
-                console.warn("Gemini API call failed, trying OpenRouter...", err);
-            }
+        // Keep only the recent conversation so replies stay fast
+        const history = formattedMessages.slice(1).slice(-12);
+        while (history.length && history[0].role !== "user") history.shift();
+        if (history.length === 0) history.push({ role: "user", content: "Hello, I'm ready to begin the interview." });
+        const reply = (content: string) =>
+            NextResponse.json({ role: "ai", content, timestamp: new Date().toISOString() });
+
+        // 1. GROQ (optional, the fastest option: set GROQ_API_KEY)
+        if (GROQ_API_KEY) {
+            const msgs = [formattedMessages[0], ...history];
+            let text = await callOpenAICompat("https://api.groq.com/openai/v1/chat/completions", GROQ_API_KEY, GROQ_MODEL, msgs, 8000, { reasoning_effort: "low" });
+            if (!text) text = await callOpenAICompat("https://api.groq.com/openai/v1/chat/completions", GROQ_API_KEY, GROQ_MODEL, msgs, 8000);
+            if (text) return reply(text);
         }
 
-        // 2. TRY OPENROUTER FREE MODELS
-        try {
-            const openRouterRes = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "Authorization": `Bearer ${OPENROUTER_API_KEY || "sk-or-v1-free"}`
-                },
-                body: JSON.stringify({
-                    model: "google/gemini-2.5-flash:free",
-                    messages: formattedMessages,
-                    max_tokens: 1024,
-                    temperature: 0.7
-                })
-            });
-            if (openRouterRes.ok) {
-                const orData = await openRouterRes.json();
-                const text = orData.choices?.[0]?.message?.content;
-                if (text) {
-                    return NextResponse.json({
-                        role: "ai",
-                        content: text,
-                        timestamp: new Date().toISOString()
-                    });
-                }
-            }
-        } catch (err) {
-            console.warn("OpenRouter API call failed, trying LiteRouter...", err);
+        // 2. GEMINI (tries fast models first, remembers the one that works)
+        const geminiText = await callGemini(systemInstruction, history);
+        if (geminiText) return reply(geminiText);
+
+        // 3. OPENROUTER (only if you set a key)
+        if (OPENROUTER_API_KEY) {
+            const text = await callOpenAICompat("https://openrouter.ai/api/v1/chat/completions", OPENROUTER_API_KEY, OPENROUTER_MODEL, [formattedMessages[0], ...history], 10000);
+            if (text) return reply(text);
         }
 
-        // 3. TRY LITEROUTER API
+        // 4. LITEROUTER (only if you set a key)
         if (LITEROUTER_API_KEY) {
-            try {
-                const liteRes = await fetch("https://api.literouter.com/v1/chat/completions", {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        "Authorization": `Bearer ${LITEROUTER_API_KEY}`
-                    },
-                    body: JSON.stringify({
-                        model: "gemini-free",
-                        messages: formattedMessages,
-                        max_tokens: 1024,
-                        temperature: 0.7
-                    })
-                });
-                if (liteRes.ok) {
-                    const liteData = await liteRes.json();
-                    const text = liteData.choices?.[0]?.message?.content;
-                    if (text) {
-                        return NextResponse.json({
-                            role: "ai",
-                            content: text,
-                            timestamp: new Date().toISOString()
-                        });
-                    }
-                }
-            } catch (err) {
-                console.warn("LiteRouter API call failed, engaging fallback engine...", err);
-            }
+            const text = await callOpenAICompat("https://api.literouter.com/v1/chat/completions", LITEROUTER_API_KEY, "gemini-free", [formattedMessages[0], ...history], 10000);
+            if (text) return reply(text);
         }
 
-        // 4. INTELLIGENT FALLBACK QUESTION ENGINE (Zero 404, Zero 500 guarantee)
+        // 5. INTELLIGENT FALLBACK QUESTION ENGINE (Zero 404, Zero 500 guarantee)
         const fallbackText = generateFallbackQuestion(type || "Technical", cv, messages.length, lastMessage, topic);
         return NextResponse.json({
             role: "ai",

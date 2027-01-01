@@ -29,6 +29,7 @@ app.use(
     origin: (origin, callback) => {
       if (!origin) return callback(null, true); // curl / Postman / same-origin
       if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return callback(null, true);
+      if (/^https:\/\/[a-z0-9-]+\.onrender\.com$/i.test(origin)) return callback(null, true); // your Render frontend
       if (allowedOrigins.includes("*") || allowedOrigins.includes(origin)) return callback(null, true);
       return callback(new Error(`CORS blocked for origin ${origin}`));
     },

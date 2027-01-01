@@ -13,15 +13,23 @@ export async function adminFetch(endpoint: string, options: RequestInit = {}) {
         ...options.headers,
     };
 
-    let response: Response;
-    try {
-        response = await fetch(`${API_BASE_URL}${endpoint}`, {
-            ...options,
-            headers,
-        });
-    } catch {
+    // A free Render backend sleeps when idle and needs up to ~60 seconds to wake up,
+    // so we retry a few times before giving up.
+    let response: Response | null = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+            response = await fetch(`${API_BASE_URL}${endpoint}`, {
+                ...options,
+                headers,
+            });
+            break;
+        } catch {
+            if (attempt < 3) await new Promise((r) => setTimeout(r, 6000));
+        }
+    }
+    if (!response) {
         const error = new Error(
-            `Cannot reach the admin server at ${API_BASE_URL}. Start it with: cd admin-backend && npm run dev (and make sure MongoDB is running).`
+            `Cannot reach the admin server at ${API_BASE_URL}. If it is hosted on Render's free plan it may be waking up — wait a minute and refresh. Otherwise check that the backend is running.`
         );
         (error as any).status = 0;
         throw error;
