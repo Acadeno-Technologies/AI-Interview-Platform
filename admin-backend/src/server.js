@@ -14,6 +14,7 @@ const authRoutes = require("./routes/auth.routes.js");
 const interviewTypeRoutes = require("./routes/interviewType.routes.js");
 const interviewConfigRoutes = require("./routes/interviewConfig.routes.js");
 const candidateRoutes = require("./routes/candidate.routes.js");
+const sessionRoutes = require("./routes/session.routes.js");
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -36,6 +37,8 @@ app.use(
     credentials: true,
   })
 );
+// Interview sessions contain full transcripts, so they get a bigger body limit (must come first)
+app.use("/sessions", express.json({ limit: "2mb" }), sessionRoutes);
 app.use(express.json({ limit: "10kb" }));
 app.use(express.urlencoded({ extended: true }));
 

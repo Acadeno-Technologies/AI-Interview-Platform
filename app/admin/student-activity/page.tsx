@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { adminFetch } from "@/lib/admin-api";
 import { 
     Users, Clock, FileText, CheckCircle2, ChevronRight,
     ArrowLeft, Search, Filter, Shield, Brain, Sparkles, MessageSquare, AlertCircle,
@@ -62,27 +63,24 @@ export default function AdminStudentActivityPage() {
         fetchLogs();
     }, []);
 
+    // Sessions come from the admin database, so every student who finished an interview is listed
     const fetchLogs = async () => {
         setLoading(true);
         try {
-            const res = await fetch("/api/interviews");
-            if (res.ok) {
-                const data = await res.json();
-                const items: LogDetail[] = data.interviews || [];
-                setLogs(items);
-                if (items.length > 0) {
-                    setSelectedLog(items[0]);
-                }
+            const result = await adminFetch("/sessions");
+            const items: LogDetail[] = result.data || [];
+            setLogs(items);
+            if (items.length > 0) {
+                handleSelectLog(items[0]);
             } else {
-                // Fallback to /api/history
-                const resHist = await fetch("/api/history");
-                if (resHist.ok) {
-                    const histData = await resHist.json();
-                    setLogs(histData);
-                }
+                setSelectedLog(null);
             }
-        } catch (err) {
-            console.error("Error fetching logs:", err);
+        } catch (err: any) {
+            console.warn("Error fetching sessions:", err);
+            if (err.status === 401) {
+                localStorage.removeItem("admin_token");
+                router.replace("/admin/login");
+            }
         } finally {
             setLoading(false);
         }
@@ -93,13 +91,12 @@ export default function AdminStudentActivityPage() {
         if (!item.chat_history || item.chat_history.length === 0) {
             setFetchingDetail(true);
             try {
-                const res = await fetch(`/api/history/${item.id}`);
-                if (res.ok) {
-                    const fullData = await res.json();
-                    setSelectedLog(fullData);
+                const result = await adminFetch(`/sessions/${item.id}`);
+                if (result.data) {
+                    setSelectedLog({ ...result.data, id: item.id });
                 }
             } catch (err) {
-                console.error("Failed to load full detail:", err);
+                console.warn("Failed to load full detail:", err);
             } finally {
                 setFetchingDetail(false);
             }
